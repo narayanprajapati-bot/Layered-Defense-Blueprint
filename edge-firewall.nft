@@ -1,0 +1,57 @@
+#!/usr/sbin/nft -f
+# FW-EDGE: stateful perimeter policy, default deny
+flush ruleset
+
+define WAN      = "eth0"
+define DMZ      = "eth1"
+define INSIDE   = "eth2"
+define IPSEC    = "vti0"
+define WEB_RP   = 10.10.10.10
+define MAIL_GW  = 10.10.10.20
+define DNS_EXT  = 10.10.10.30
+define APP_SRV  = 10.10.30.20
+define ERP_API  = 10.10.30.40
+define AWS_APP  = 10.20.2.0/24
+
+table inet edge {
+  set blocked_v4 {              # filled by SOAR / threat-intel feed
+    type ipv4_addr; flags interval;
+  }
+
+  chain input {
+    type filter hook input priority 0; policy drop;
+    ct state established,related accept
+    ct state invalid drop
+    iif "lo" accept
+    ip saddr @blocked_v4 drop
+    iifname $INSIDE ip saddr 10.10.99.0/24 tcp dport 22 accept   # mgmt only
+    iifname $WAN udp dport { 500, 4500 } accept                  # IKEv2 / NAT-T
+    icmp type echo-request limit rate 5/second accept
+  }
+
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+    ct state established,related accept
+    ct state invalid drop
+    ip saddr @blocked_v4 drop
+
+    # B1: Internet -> DMZ (named hosts and ports only)
+    iifname $WAN oifname $DMZ ip daddr $WEB_RP tcp dport { 80, 443 } \
+        ct state new limit rate 500/second accept
+    iifname $WAN oifname $DMZ ip daddr $MAIL_GW tcp dport 25 ct state new accept
+    iifname $WAN oifname $DMZ ip daddr $DNS_EXT meta l4proto { tcp, udp } \
+        th dport 53 ct state new accept
+
+    # B2: DMZ -> inside, one host pair only
+    iifname $DMZ oifname $INSIDE ip saddr $WEB_RP ip daddr $APP_SRV \
+        tcp dport 8443 ct state new accept
+
+    # B4: AWS app tier -> ERP API only (initiated from cloud)
+    iifname $IPSEC oifname $INSIDE ip saddr $AWS_APP ip daddr $ERP_API \
+        tcp dport 443 ct state new accept
+
+    # Everything else is logged (rate limited) and dropped
+    limit rate 10/second log prefix "FW-EDGE DROP: "
+    counter drop
+  }
+}
